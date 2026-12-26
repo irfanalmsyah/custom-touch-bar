@@ -6,17 +6,26 @@ struct Line: Equatable { let time: Double; let text: String }
 
 func parseLRC(_ lrc: String) -> [Line] {
     let tag = #/\[(\d+):(\d+(?:\.\d+)?)\]/#
-    return lrc.split(whereSeparator: \.isNewline).flatMap { row -> [Line] in
+    let lines = lrc.split(whereSeparator: \.isNewline).flatMap { row -> [Line] in
         // Some songs also have a time for each word: <00:28.93>Ooh,
         let text = row.replacing(tag, with: "").replacing(#/<\d+:\d+(?:\.\d+)?>/#, with: "")
             .split(separator: " ").joined(separator: " ")
         return row.matches(of: tag).map { Line(time: Double($0.1)! * 60 + Double($0.2)!, text: text) }
     }.sorted { $0.time < $1.time }
+    // Skip pauses under 5 s, so the neighbors of a line are lyrics and not "♪".
+    return lines.enumerated().filter { i, line in
+        !line.text.isEmpty || i + 1 == lines.count || lines[i + 1].time - line.time >= 5
+    }.map(\.element)
 }
 
-func currentText(_ lines: [Line], at position: Double) -> String {
-    let text = lines.last { $0.time <= position }?.text ?? ""
-    return text.isEmpty ? "♪" : text
+/// The texts to show in order. The first "♪" is for the time before the first line.
+func stripTexts(_ lines: [Line]) -> [String] {
+    ["♪"] + lines.map { $0.text.isEmpty ? "♪" : $0.text }
+}
+
+/// Index into stripTexts.
+func currentIndex(_ lines: [Line], at position: Double) -> Int {
+    (lines.lastIndex { $0.time <= position } ?? -1) + 1
 }
 
 struct Track { let id, name, artist, album: String; let duration: Double; var cover = "" }
@@ -137,7 +146,101 @@ final class SlidingLabel: NSView {
     }
 }
 
-/// Cover | title over "artist – album" | lyric over progress bar. The Touch Bar is 30 pt high.
+/// Previous, current and next line in a row. The row slides when the current line changes.
+final class LyricStrip: NSView {
+    let gap: CGFloat = 28
+    let sideScale: CGFloat = 0.65
+    let sideOpacity: Float = 0.45
+    let slideTime = 0.4
+    var texts: [String] = []
+    var index = 0
+    var shown: [Int: CATextLayer] = [:]
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        // Fade the outer lines at both edges. This also clips them.
+        let fade = CAGradientLayer()
+        fade.frame = bounds
+        fade.startPoint = CGPoint(x: 0, y: 0.5)
+        fade.endPoint = CGPoint(x: 1, y: 0.5)
+        fade.colors = [NSColor.clear, .black, .black, .clear].map(\.cgColor)
+        fade.locations = [0, 0.04, 0.96, 1]
+        layer?.mask = fade
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ newTexts: [String], _ newIndex: Int) {
+        let sameSong = newTexts == texts
+        if sameSong && newIndex == index && !shown.isEmpty { return }
+        // Slide only to a neighbor. A new song or a seek changes at once.
+        let slides = sameSong && abs(newIndex - index) == 1
+        let forward = newIndex > index
+        if !slides {
+            shown.values.forEach { $0.removeFromSuperlayer() }
+            shown = [:]
+        }
+        texts = newTexts
+        index = newIndex
+        let wanted = (index - 1...index + 1).filter(texts.indices.contains)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for i in wanted where shown[i] == nil {
+            let line = makeLine(texts[i])
+            let outside = line.bounds.width * sideScale / 2
+            place(line, x: forward ? bounds.width + outside : -outside, scale: sideScale, opacity: 0)
+            layer?.addSublayer(line)
+            shown[i] = line
+        }
+        CATransaction.commit()
+        CATransaction.flush() // The new lines need a start position on screen before they can slide.
+
+        let leaving = shown.filter { !wanted.contains($0.key) }
+        leaving.keys.forEach { shown[$0] = nil }
+        CATransaction.begin()
+        CATransaction.setDisableActions(!slides)
+        CATransaction.setAnimationDuration(slideTime)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
+        CATransaction.setCompletionBlock { leaving.values.forEach { $0.removeFromSuperlayer() } }
+        let half = (shown[index]?.bounds.width ?? 0) / 2
+        for (i, line) in shown {
+            let distance = half + gap + line.bounds.width * sideScale / 2
+            place(line, x: bounds.midX + distance * CGFloat(i - index),
+                  scale: i == index ? 1 : sideScale, opacity: i == index ? 1 : sideOpacity)
+        }
+        for line in leaving.values {
+            let outside = line.bounds.width * sideScale / 2
+            place(line, x: forward ? -outside : bounds.width + outside, scale: sideScale, opacity: 0)
+        }
+        CATransaction.commit()
+    }
+
+    func place(_ line: CATextLayer, x: CGFloat, scale: CGFloat, opacity: Float) {
+        line.position = CGPoint(x: x, y: bounds.midY)
+        line.transform = CATransform3DMakeScale(scale, scale, 1)
+        line.opacity = opacity
+    }
+
+    func makeLine(_ text: String) -> CATextLayer {
+        func styled(_ size: CGFloat) -> NSAttributedString {
+            NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor.white])
+        }
+        // Shrink long lines to leave room for the neighbors. Very long lines may use the full width.
+        let fitting = stride(from: 18.0, through: 11.0, by: -1.0).map(styled)
+            .enumerated().first { $1.size().width <= ($0 <= 5 ? 500 : 640) }?.element
+        let string = fitting ?? styled(11)
+        let line = CATextLayer()
+        line.string = string
+        line.contentsScale = 2
+        line.truncationMode = .end
+        line.bounds.size = CGSize(width: min(ceil(string.size().width) + 1, 640), height: ceil(string.size().height))
+        return line
+    }
+}
+
+/// Cover | title over "artist – album" | lyrics over progress bar. The Touch Bar is 30 pt high.
 final class BarView: NSView {
     static let width: CGFloat = 1000
     let lyricX: CGFloat = 310
@@ -147,17 +250,16 @@ final class BarView: NSView {
                              font: .systemFont(ofSize: 12, weight: .semibold), color: .white)
     let detail = SlidingLabel(frame: NSRect(x: 38, y: 0, width: 256, height: 14),
                               font: .systemFont(ofSize: 10), color: .lightGray)
-    let lyric = NSTextField(labelWithString: "")
+    let lyrics: LyricStrip
     let progressTrack = NSView()
     let progressFill = NSView()
 
     init() {
+        lyrics = LyricStrip(frame: NSRect(x: lyricX, y: 4, width: Self.width - lyricX, height: 26))
         super.init(frame: NSRect(x: 0, y: 0, width: Self.width, height: 30))
         widthAnchor.constraint(equalToConstant: Self.width).isActive = true
         heightAnchor.constraint(equalToConstant: 30).isActive = true
         cover.imageScaling = .scaleProportionallyUpOrDown
-        lyric.alignment = .center
-        lyric.textColor = .white
         progressTrack.frame = NSRect(x: lyricX, y: 0, width: lyricWidth, height: 3)
         progressFill.frame = NSRect(x: lyricX, y: 0, width: 0, height: 3)
         for (view, color) in [(progressTrack, NSColor.darkGray), (progressFill, .systemGreen)] {
@@ -165,8 +267,7 @@ final class BarView: NSView {
             view.layer?.backgroundColor = color.cgColor
             view.layer?.cornerRadius = 1.5
         }
-        lyric.lineBreakMode = .byTruncatingTail
-        for view in [cover, title, detail, lyric, progressTrack, progressFill] { addSubview(view) }
+        for view in [cover, title, detail, lyrics, progressTrack, progressFill] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -181,17 +282,6 @@ final class BarView: NSView {
     func setProgress(_ fraction: Double) {
         progressFill.frame.size.width = lyricWidth * min(max(fraction, 0), 1)
     }
-
-    func setLyric(_ text: String) {
-        guard text != lyric.stringValue else { return }
-        let size = stride(from: 18.0, to: 11.0, by: -1.0).first {
-            (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: $0)]).width < lyricWidth - 8
-        } ?? 11
-        lyric.font = .systemFont(ofSize: size)
-        lyric.stringValue = text
-        let height = lyric.intrinsicContentSize.height
-        lyric.frame = NSRect(x: lyricX, y: 4 + (26 - height) / 2, width: lyricWidth, height: height)
-    }
 }
 
 final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
@@ -200,7 +290,8 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     let bar = NSTouchBar()
     var shown = false
     var track: Track?
-    var lines: [Line]?
+    var lines: [Line]? { didSet { texts = stripTexts(lines ?? []) } }
+    var texts: [String] = []
     var cache: [String: [Line]] = [:]
     var position = 0.0
     var readAt = Date()
@@ -232,7 +323,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         case .denied:
             track = nil
             view.setTrack(nil)
-            view.setLyric("Allow Custom Touch Bar in System Settings > Privacy & Security > Automation")
+            view.lyrics.show(["Allow Custom Touch Bar in System Settings > Privacy & Security > Automation"], 0)
             show(true)
         case .playing(let new, let pos):
             position = pos
@@ -286,10 +377,10 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         guard let track else { return }
         let now = position + Date().timeIntervalSince(readAt)
         view.setProgress(track.duration > 0 ? now / track.duration : 0)
-        guard let lines else { return view.setLyric("♪") }
-        guard !lines.isEmpty else { return view.setLyric("No timed lyrics") }
+        guard let lines else { return view.lyrics.show(["♪"], 0) }
+        guard !lines.isEmpty else { return view.lyrics.show(["No timed lyrics"], 0) }
         // Timing knob: defaults write local.customtouchbar offset -float 0.3 (positive = earlier)
-        view.setLyric(currentText(lines, at: now + UserDefaults.standard.double(forKey: "offset")))
+        view.lyrics.show(texts, currentIndex(lines, at: now + UserDefaults.standard.double(forKey: "offset")))
     }
 
     func show(_ on: Bool) {
@@ -315,10 +406,12 @@ if CommandLine.arguments.contains("--test") {
     let l = parseLRC("[ar:X]\n[00:10.50]one\n[01:02.00]\n[00:20.00][01:30.00] twice\r\n")
     precondition(l == [Line(time: 10.5, text: "one"), Line(time: 20, text: "twice"), Line(time: 62, text: ""), Line(time: 90, text: "twice")])
     precondition(parseLRC("[00:01.00] <00:01.00>Ooh, <00:01.50><00:01.60>right <00:02.00> now<00:02.50>") == [Line(time: 1, text: "Ooh, right now")])
-    precondition(currentText(l, at: 0) == "♪")
-    precondition(currentText(l, at: 19.9) == "one")
-    precondition(currentText(l, at: 70) == "♪")
-    precondition(currentText(l, at: 999) == "twice")
+    precondition(parseLRC("[00:01.00]a\n[00:03.00]\n[00:04.00]b\n[00:06.00]\n[00:20.00]c").map(\.text) == ["a", "b", "", "c"])
+    precondition(stripTexts(l) == ["♪", "one", "twice", "♪", "twice"])
+    precondition(currentIndex(l, at: 0) == 0)
+    precondition(currentIndex(l, at: 19.9) == 1)
+    precondition(currentIndex(l, at: 70) == 3)
+    precondition(currentIndex(l, at: 999) == 4)
     let live = try await fetchLyrics(Track(id: "", name: "Yellow", artist: "Coldplay", album: "Parachutes", duration: 267))
     precondition(live.count > 10, "LRCLIB returned no lyrics")
     let none = try await fetchLyrics(Track(id: "", name: "zzqx no such song", artist: "zzqx", album: "zzqx", duration: 100))
