@@ -296,34 +296,85 @@ final class LyricStrip: NSView {
     }
 }
 
+/// Progress line from the album color to a bright, glowing tip.
+final class ProgressBar: NSView {
+    let lineHeight: CGFloat = 3
+    let track = CALayer()
+    let fill = CAGradientLayer()
+    let tip = CALayer()
+
+    init(frame: NSRect, color: NSColor) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = true
+
+        track.frame = CGRect(x: 0, y: 0, width: bounds.width, height: lineHeight)
+        track.backgroundColor = progressTrackColor.cgColor
+        fill.startPoint = CGPoint(x: 0, y: 0.5)
+        fill.endPoint = CGPoint(x: 1, y: 0.5)
+        for line in [track, fill] { line.cornerRadius = lineHeight / 2 }
+
+        let dot = NSImage(size: NSSize(width: 32, height: 32), flipped: false) { _ in
+            let center = NSPoint(x: 16, y: 16)
+            NSGradient(colors: [.white, NSColor(white: 1, alpha: 0.35), NSColor(white: 1, alpha: 0)])!
+                .draw(fromCenter: center, radius: 0, toCenter: center, radius: 16, options: [])
+            return true
+        }.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        tip.contents = dot
+        tip.bounds.size = CGSize(width: 14, height: 14)
+
+        for part in [track, fill, tip] { layer?.addSublayer(part) }
+        setColor(color)
+        setProgress(0)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setColor(_ color: NSColor) {
+        let hot = color.blended(withFraction: 0.75, of: .white) ?? .white
+        withoutAnimation {
+            fill.colors = [color.cgColor, color.cgColor, hot.cgColor]
+            fill.locations = [0, 0.4, 1]
+        }
+    }
+
+    func setProgress(_ fraction: Double) {
+        let x = bounds.width * min(max(fraction, 0), 1)
+        withoutAnimation {
+            fill.frame = CGRect(x: 0, y: 0, width: x, height: lineHeight)
+            tip.position = CGPoint(x: x, y: lineHeight / 2)
+            tip.isHidden = x == 0
+        }
+    }
+
+    func withoutAnimation(_ change: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        change()
+        CATransaction.commit()
+    }
+}
+
 /// Cover | title over "artist – album" | lyrics over progress bar. The Touch Bar is 30 pt high.
 final class BarView: NSView {
     static let width: CGFloat = 1000
     let lyricX: CGFloat = 310
-    var lyricWidth: CGFloat { Self.width - lyricX }
     let cover = NSImageView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
     let title = SlidingLabel(frame: NSRect(x: 38, y: 14, width: 256, height: 16),
                              font: .systemFont(ofSize: 12, weight: .semibold), color: .white)
     let detail = SlidingLabel(frame: NSRect(x: 38, y: 0, width: 256, height: 14),
                               font: .systemFont(ofSize: 10), color: .lightGray)
     let lyrics: LyricStrip
-    let progressTrack = NSView()
-    let progressFill = NSView()
+    let progress: ProgressBar
 
     init() {
         lyrics = LyricStrip(frame: NSRect(x: lyricX, y: 4, width: Self.width - lyricX, height: 26))
+        progress = ProgressBar(frame: NSRect(x: lyricX, y: 0, width: Self.width - lyricX, height: 30), color: neutralColor)
         super.init(frame: NSRect(x: 0, y: 0, width: Self.width, height: 30))
         widthAnchor.constraint(equalToConstant: Self.width).isActive = true
         heightAnchor.constraint(equalToConstant: 30).isActive = true
         cover.imageScaling = .scaleProportionallyUpOrDown
-        progressTrack.frame = NSRect(x: lyricX, y: 0, width: lyricWidth, height: 3)
-        progressFill.frame = NSRect(x: lyricX, y: 0, width: 0, height: 3)
-        for (view, color) in [(progressTrack, progressTrackColor), (progressFill, neutralColor)] {
-            view.wantsLayer = true
-            view.layer?.backgroundColor = color.cgColor
-            view.layer?.cornerRadius = 1.5
-        }
-        for view in [cover, title, detail, lyrics, progressTrack, progressFill] { addSubview(view) }
+        for view in [cover, title, detail, progress, lyrics] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -332,16 +383,12 @@ final class BarView: NSView {
         setCover(nil)
         title.text = track?.name ?? ""
         detail.text = [track?.artist, track?.album].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " – ")
-        setProgress(0)
+        progress.setProgress(0)
     }
 
     func setCover(_ image: NSImage?) {
         cover.image = image
-        progressFill.layer?.backgroundColor = (image.map(albumColor) ?? neutralColor).cgColor
-    }
-
-    func setProgress(_ fraction: Double) {
-        progressFill.frame.size.width = lyricWidth * min(max(fraction, 0), 1)
+        progress.setColor(image.map(albumColor) ?? neutralColor)
     }
 }
 
@@ -437,7 +484,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     func draw() {
         guard let track else { return }
         let now = position + Date().timeIntervalSince(readAt)
-        view.setProgress(track.duration > 0 ? now / track.duration : 0)
+        view.progress.setProgress(track.duration > 0 ? now / track.duration : 0)
         guard let lines else { return view.lyrics.show(["♪"], 0) }
         guard !lines.isEmpty else { return view.lyrics.show(["No timed lyrics"], 0) }
         // Timing knob: defaults write local.customtouchbar offset -float 0.3 (positive = earlier)
