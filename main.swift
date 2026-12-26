@@ -97,14 +97,56 @@ func readSpotify() -> Player {
 
 // MARK: Touch Bar
 
+/// One line of text. If it is too long, it slides to its end and back.
+final class SlidingLabel: NSView {
+    let label = NSTextField(labelWithString: "")
+    var text: String {
+        get { label.stringValue }
+        set { label.stringValue = newValue; restart() }
+    }
+
+    init(frame: NSRect, font: NSFont, color: NSColor) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        label.font = font
+        label.textColor = color
+        label.wantsLayer = true
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidMoveToWindow() { restart() }
+
+    func restart() {
+        label.sizeToFit()
+        label.setFrameOrigin(NSPoint(x: 0, y: bounds.height - label.frame.height))
+        label.layer?.removeAnimation(forKey: "slide")
+        let overflow = label.frame.width - bounds.width
+        guard overflow > 0 else { return }
+        let hold = 2.0, slide = overflow / 25 // seconds, at 25 pt per second
+        let total = 2 * (hold + slide)
+        let animation = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        animation.values = [0, 0, -overflow, -overflow, 0]
+        animation.keyTimes = [0, hold, hold + slide, 2 * hold + slide, total].map { NSNumber(value: $0 / total) }
+        animation.duration = total
+        animation.repeatCount = .infinity
+        animation.isRemovedOnCompletion = false
+        label.layer?.add(animation, forKey: "slide")
+    }
+}
+
 /// Cover | title over "artist – album" | lyric over progress bar. The Touch Bar is 30 pt high.
 final class BarView: NSView {
     static let width: CGFloat = 1000
     let lyricX: CGFloat = 310
     var lyricWidth: CGFloat { Self.width - lyricX }
     let cover = NSImageView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
-    let title = NSTextField(labelWithString: "")
-    let detail = NSTextField(labelWithString: "")
+    let title = SlidingLabel(frame: NSRect(x: 38, y: 14, width: 256, height: 16),
+                             font: .systemFont(ofSize: 12, weight: .semibold), color: .white)
+    let detail = SlidingLabel(frame: NSRect(x: 38, y: 0, width: 256, height: 14),
+                              font: .systemFont(ofSize: 10), color: .lightGray)
     let lyric = NSTextField(labelWithString: "")
     let progressTrack = NSView()
     let progressFill = NSView()
@@ -114,12 +156,6 @@ final class BarView: NSView {
         widthAnchor.constraint(equalToConstant: Self.width).isActive = true
         heightAnchor.constraint(equalToConstant: 30).isActive = true
         cover.imageScaling = .scaleProportionallyUpOrDown
-        title.frame = NSRect(x: 38, y: 14, width: 256, height: 16)
-        title.font = .systemFont(ofSize: 12, weight: .semibold)
-        title.textColor = .white
-        detail.frame = NSRect(x: 38, y: 0, width: 256, height: 14)
-        detail.font = .systemFont(ofSize: 10)
-        detail.textColor = .lightGray
         lyric.alignment = .center
         lyric.textColor = .white
         progressTrack.frame = NSRect(x: lyricX, y: 0, width: lyricWidth, height: 3)
@@ -129,8 +165,7 @@ final class BarView: NSView {
             view.layer?.backgroundColor = color.cgColor
             view.layer?.cornerRadius = 1.5
         }
-        for label in [title, lyric] { label.lineBreakMode = .byTruncatingTail }
-        detail.lineBreakMode = .byTruncatingMiddle // keeps the year visible
+        lyric.lineBreakMode = .byTruncatingTail
         for view in [cover, title, detail, lyric, progressTrack, progressFill] { addSubview(view) }
     }
 
@@ -138,8 +173,8 @@ final class BarView: NSView {
 
     func setTrack(_ track: Track?) {
         cover.image = nil
-        title.stringValue = track?.name ?? ""
-        detail.stringValue = [track?.artist, track?.album].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " – ")
+        title.text = track?.name ?? ""
+        detail.text = [track?.artist, track?.album].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " – ")
         setProgress(0)
     }
 
@@ -243,7 +278,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     func loadYear(_ wanted: Track) {
         Task { @MainActor in
             guard let year = await fetchYear(wanted.id), track?.id == wanted.id else { return }
-            view.detail.stringValue += " (\(year))"
+            view.detail.text += " (\(year))"
         }
     }
 
