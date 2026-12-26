@@ -104,6 +104,62 @@ func readSpotify() -> Player {
     return .playing(track, position: r.atIndex(6)?.doubleValue ?? 0)
 }
 
+// MARK: Album color
+
+let progressTrackColor = NSColor(srgbRed: 0.25, green: 0.25, blue: 0.25, alpha: 1)
+let neutralColor = NSColor(srgbRed: 0.85, green: 0.85, blue: 0.85, alpha: 1)
+
+/// WCAG contrast ratio, from 1 to 21. Both colors must be sRGB.
+func contrast(_ a: NSColor, _ b: NSColor) -> Double {
+    func luminance(_ c: NSColor) -> Double {
+        let v = [c.redComponent, c.greenComponent, c.blueComponent].map { x in
+            x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+    }
+    let l = [luminance(a), luminance(b)].sorted()
+    return (l[1] + 0.05) / (l[0] + 0.05)
+}
+
+/// Keeps the hue. Makes the color brighter, then paler, until it has 3:1 contrast with the unfilled bar.
+func readable(_ color: NSColor) -> NSColor {
+    var brightness = color.brightnessComponent, saturation = color.saturationComponent
+    while true {
+        // NSColor(hue:...) uses another color space, so convert it.
+        let c = NSColor(colorSpace: .sRGB, hue: color.hueComponent, saturation: saturation, brightness: brightness, alpha: 1)
+        if contrast(c, progressTrackColor) >= 3 { return c }
+        if brightness < 1 { brightness = min(brightness + 0.05, 1) } else { saturation = max(saturation - 0.05, 0) }
+    }
+}
+
+/// The strongest hue in the cover, or a neutral color for a gray cover.
+func albumColor(_ cover: NSImage) -> NSColor {
+    let n = 32
+    guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: n, pixelsHigh: n, bitsPerSample: 8, samplesPerPixel: 4,
+                                        hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: n * 4, bitsPerPixel: 32),
+          let data = bitmap.bitmapData else { return neutralColor }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+    cover.draw(in: NSRect(x: 0, y: 0, width: n, height: n))
+    NSGraphicsContext.restoreGraphicsState()
+
+    // Add up the pixels in 12 hue groups. Vivid pixels count more.
+    var groups = Array(repeating: (weight: 0.0, r: 0.0, g: 0.0, b: 0.0), count: 12)
+    for i in 0..<n * n {
+        let (r, g, b) = (Double(data[i * 4]) / 255, Double(data[i * 4 + 1]) / 255, Double(data[i * 4 + 2]) / 255)
+        let weight = max(r, g, b) - min(r, g, b)
+        guard weight > 0.15 else { continue }
+        let group = Int(NSColor(srgbRed: r, green: g, blue: b, alpha: 1).hueComponent * 12) % 12
+        groups[group].weight += weight
+        groups[group].r += r * weight
+        groups[group].g += g * weight
+        groups[group].b += b * weight
+    }
+    let best = groups.max { $0.weight < $1.weight }!
+    guard best.weight > 0.01 * Double(n * n) else { return neutralColor }
+    return readable(NSColor(srgbRed: best.r / best.weight, green: best.g / best.weight, blue: best.b / best.weight, alpha: 1))
+}
+
 // MARK: Touch Bar
 
 /// One line of text. If it is too long, it slides to its end and back.
@@ -262,7 +318,7 @@ final class BarView: NSView {
         cover.imageScaling = .scaleProportionallyUpOrDown
         progressTrack.frame = NSRect(x: lyricX, y: 0, width: lyricWidth, height: 3)
         progressFill.frame = NSRect(x: lyricX, y: 0, width: 0, height: 3)
-        for (view, color) in [(progressTrack, NSColor.darkGray), (progressFill, .systemGreen)] {
+        for (view, color) in [(progressTrack, progressTrackColor), (progressFill, neutralColor)] {
             view.wantsLayer = true
             view.layer?.backgroundColor = color.cgColor
             view.layer?.cornerRadius = 1.5
@@ -273,10 +329,15 @@ final class BarView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func setTrack(_ track: Track?) {
-        cover.image = nil
+        setCover(nil)
         title.text = track?.name ?? ""
         detail.text = [track?.artist, track?.album].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " – ")
         setProgress(0)
+    }
+
+    func setCover(_ image: NSImage?) {
+        cover.image = image
+        progressFill.layer?.backgroundColor = (image.map(albumColor) ?? neutralColor).cgColor
     }
 
     func setProgress(_ fraction: Double) {
@@ -362,7 +423,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         guard let url = URL(string: wanted.cover), url.scheme == "https" else { return }
         Task { @MainActor in
             guard let (data, _) = try? await URLSession.shared.data(from: url), track?.id == wanted.id else { return }
-            view.cover.image = NSImage(data: data)
+            view.setCover(NSImage(data: data))
         }
     }
 
@@ -412,6 +473,15 @@ if CommandLine.arguments.contains("--test") {
     precondition(currentIndex(l, at: 19.9) == 1)
     precondition(currentIndex(l, at: 70) == 3)
     precondition(currentIndex(l, at: 999) == 4)
+    func solid(_ c: NSColor) -> NSImage {
+        NSImage(size: NSSize(width: 64, height: 64), flipped: false) { c.setFill(); $0.fill(); return true }
+    }
+    for c in [NSColor(srgbRed: 0, green: 0, blue: 0.3, alpha: 1), NSColor(srgbRed: 0.3, green: 0, blue: 0, alpha: 1), NSColor(srgbRed: 0.9, green: 0.8, blue: 0.1, alpha: 1)] {
+        let picked = albumColor(solid(c))
+        precondition(contrast(picked, progressTrackColor) >= 3)
+        precondition(abs(picked.hueComponent - c.hueComponent) < 0.04, "hue changed")
+    }
+    precondition(albumColor(solid(NSColor(srgbRed: 0.4, green: 0.4, blue: 0.4, alpha: 1))) == neutralColor)
     let live = try await fetchLyrics(Track(id: "", name: "Yellow", artist: "Coldplay", album: "Parachutes", duration: 267))
     precondition(live.count > 10, "LRCLIB returned no lyrics")
     let none = try await fetchLyrics(Track(id: "", name: "zzqx no such song", artist: "zzqx", album: "zzqx", duration: 100))
