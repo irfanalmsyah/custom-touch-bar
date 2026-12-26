@@ -7,7 +7,9 @@ struct Line: Equatable { let time: Double; let text: String }
 func parseLRC(_ lrc: String) -> [Line] {
     let tag = #/\[(\d+):(\d+(?:\.\d+)?)\]/#
     return lrc.split(whereSeparator: \.isNewline).flatMap { row -> [Line] in
-        let text = row.replacing(tag, with: "").trimmingCharacters(in: .whitespaces)
+        // Some songs also have a time for each word: <00:28.93>Ooh,
+        let text = row.replacing(tag, with: "").replacing(#/<\d+:\d+(?:\.\d+)?>/#, with: "")
+            .split(separator: " ").joined(separator: " ")
         return row.matches(of: tag).map { Line(time: Double($0.1)! * 60 + Double($0.2)!, text: text) }
     }.sorted { $0.time < $1.time }
 }
@@ -277,6 +279,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
 if CommandLine.arguments.contains("--test") {
     let l = parseLRC("[ar:X]\n[00:10.50]one\n[01:02.00]\n[00:20.00][01:30.00] twice\r\n")
     precondition(l == [Line(time: 10.5, text: "one"), Line(time: 20, text: "twice"), Line(time: 62, text: ""), Line(time: 90, text: "twice")])
+    precondition(parseLRC("[00:01.00] <00:01.00>Ooh, <00:01.50><00:01.60>right <00:02.00> now<00:02.50>") == [Line(time: 1, text: "Ooh, right now")])
     precondition(currentText(l, at: 0) == "♪")
     precondition(currentText(l, at: 19.9) == "one")
     precondition(currentText(l, at: 70) == "♪")
