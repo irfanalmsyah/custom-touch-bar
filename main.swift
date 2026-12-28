@@ -397,6 +397,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     let view = BarView()
     let bar = NSTouchBar()
     var shown = false
+    var hiddenUntil = Date.distantPast
     var track: Track?
     var lines: [Line]? { didSet { texts = stripTexts(lines ?? []) } }
     var texts: [String] = []
@@ -405,6 +406,9 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     var readAt = Date()
 
     func applicationDidFinishLaunching(_: Notification) {
+        let tap = NSClickGestureRecognizer(target: self, action: #selector(hideForAMoment))
+        tap.allowedTouchTypes = .direct // Touch Bar touches
+        view.addGestureRecognizer(tap)
         bar.delegate = self
         bar.defaultItemIdentifiers = [itemID]
         // Private call: hide the close button beside the lyrics.
@@ -491,8 +495,16 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         view.lyrics.show(texts, currentIndex(lines, at: now + UserDefaults.standard.double(forKey: "offset")))
     }
 
+    /// A tap shows the normal Touch Bar for 5 seconds.
+    @objc func hideForAMoment() {
+        hiddenUntil = Date() + 5
+        show(false)
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { _ in self.poll() }
+    }
+
     func show(_ on: Bool) {
         if on {
+            if Date() < hiddenUntil { return }
             if shown && bar.isVisible { return }
             NSLog("present (visible: %d)", bar.isVisible ? 1 : 0)
             // Private call: keep the bar up while other apps are in front. Placement 1 = full width.
